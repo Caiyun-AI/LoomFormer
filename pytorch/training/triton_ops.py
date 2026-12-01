@@ -83,13 +83,13 @@ def _select_kernel_config(n: int, k: int, v: int) -> _LoomKernelConfig:
   )
 
 
-def _fa_head_dim(k: int, s: int) -> int:
-  """Round `k + s` up to a native FlashAttention-2 `HEADDIM` bucket so `Is_even_K=True`."""
-  raw = k + s
+def _fa_head_dim(k: int, s: int, rope_overwrite: bool = False) -> int:
+  """Round active Q/K width (`k` if `rope_overwrite` else `k + s`) up to a native FlashAttention-2 `HEADDIM` bucket."""
+  raw = k if rope_overwrite else k + s
   for d in _FA2_HEADDIMS:
     if raw <= d:
       return d
-  return kl.qk_width(k, s)
+  return kl.qk_width(k, 0 if rope_overwrite else s)
 
 
 def _unit_inner(t: torch.Tensor) -> torch.Tensor:
@@ -497,7 +497,7 @@ def _read_fwd_train_kernel(
     T, eps, key_eps, key_scale, static_scale, q_mult,
     N: tl.constexpr, NP: tl.constexpr, K: tl.constexpr, K1P: tl.constexpr,
     V: tl.constexpr, V0: tl.constexpr, V1: tl.constexpr,
-    H: tl.constexpr, HP: tl.constexpr, QW: tl.constexpr,
+    H: tl.constexpr, HP: tl.constexpr, QK_K: tl.constexpr, QW: tl.constexpr,
     K_TAIL_P: tl.constexpr, Q_TAIL_P: tl.constexpr,
 ):
   """Fused MShift + MNorm + 4-arm MRead + RoPE writing FlashAttention-2-aligned `[B, T, N, QW]` & `[rows, N, K]`.
@@ -618,31 +618,31 @@ def _read_fwd_train_kernel(
       if arm_idx == 0:
         if t > 0:
           base = Q_SUB + row_q * (N * QW) + head[:, None] * QW
-          tl.store(base + k0[None, :], y0, mask=rm & km0[None, :])
-          if K > 64:
-            tl.store(base + k1[None, :], y1, mask=rm & km1[None, :])
+          tl.store(base + k0[None, :], y0, mask=rm & (k0 < QK_K)[None, :])
+          if K > 64 and QK_K > 64:
+            tl.store(base + k1[None, :], y1, mask=rm & (k1 < QK_K)[None, :])
           if H > 0:
-            tl.store(base + K + j[None, :], ra, mask=rm & jm[None, :])
-            tl.store(base + K + H + j[None, :], rb, mask=rm & jm[None, :])
-          if QW > K + 2 * H:
+            tl.store(base + QK_K + j[None, :], ra, mask=rm & jm[None, :])
+            tl.store(base + QK_K + H + j[None, :], rb, mask=rm & jm[None, :])
+          if QW > QK_K + 2 * H:
             zp = tl.arange(0, Q_TAIL_P)
-            tl.store(base + K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
-                     mask=rm & (zp[None, :] < QW - K - 2 * H))
+            tl.store(base + QK_K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
+                     mask=rm & (zp[None, :] < QW - QK_K - 2 * H))
         elif T > 1:
           _zero_qw_row(Q_SUB + row_pad * (N * QW) + head[:, None] * QW, rm, NP, QW)
       else:
         if t + 1 < T:
           base = K_SUB + row_k * (N * QW) + head[:, None] * QW
-          tl.store(base + k0[None, :], y0, mask=rm & km0[None, :])
-          if K > 64:
-            tl.store(base + k1[None, :], y1, mask=rm & km1[None, :])
+          tl.store(base + k0[None, :], y0, mask=rm & (k0 < QK_K)[None, :])
+          if K > 64 and QK_K > 64:
+            tl.store(base + k1[None, :], y1, mask=rm & (k1 < QK_K)[None, :])
           if H > 0:
-            tl.store(base + K + j[None, :], ra, mask=rm & jm[None, :])
-            tl.store(base + K + H + j[None, :], rb, mask=rm & jm[None, :])
-          if QW > K + 2 * H:
+            tl.store(base + QK_K + j[None, :], ra, mask=rm & jm[None, :])
+            tl.store(base + QK_K + H + j[None, :], rb, mask=rm & jm[None, :])
+          if QW > QK_K + 2 * H:
             zp = tl.arange(0, Q_TAIL_P)
-            tl.store(base + K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
-                     mask=rm & (zp[None, :] < QW - K - 2 * H))
+            tl.store(base + QK_K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
+                     mask=rm & (zp[None, :] < QW - QK_K - 2 * H))
         elif T > 1:
           _zero_qw_row(K_SUB + row_pad * (N * QW) + head[:, None] * QW, rm, NP, QW)
     else:
@@ -682,7 +682,7 @@ def _read_bwd_group_kernel(
     rows, T, eps, key_eps, key_scale, static_scale, q_mult,
     SUB: tl.constexpr, N: tl.constexpr, K: tl.constexpr, K1P: tl.constexpr,
     V: tl.constexpr, V0: tl.constexpr, V1: tl.constexpr,
-    H: tl.constexpr, HP: tl.constexpr, CR: tl.constexpr, CRP: tl.constexpr,
+    H: tl.constexpr, HP: tl.constexpr, QK_K: tl.constexpr, CR: tl.constexpr, CRP: tl.constexpr,
 ):
   """Zero-spill split-group read backward: grid=(rows, 2) for (Q/K) and (V/O_M)."""
   row = tl.program_id(0)
@@ -808,21 +808,22 @@ def _read_bwd_group_kernel(
       vm = (cm & ((is_q & (t > 0)) | ((~is_q) & (t + 1 < T))))[:, None]
       base = tl.where(is_q[:, None], qb, kb)
 
-      do0_b = (tl.load(base + k0[None, :], mask=vm & km0[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
+      do0_b = (tl.load(base + k0[None, :], mask=vm & (k0 < QK_K)[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
       if K > 64:
-        do1_b = (tl.load(base + k1[None, :], mask=vm & km1[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
+        do1_b = (tl.load(base + k1[None, :], mask=vm & (k1 < QK_K)[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
 
       # RoPE backward on the standard [Q_r, K_r] tail
-      j = tl.arange(0, HP)
-      jm = j < H
-      dra = tl.load(base + K + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
-      drb = tl.load(base + K + H + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
-      cs = tl.load(COS + t * H + j, mask=jm, other=0.0).to(tl.float32)
-      sn = tl.load(SIN + t * H + j, mask=jm, other=0.0).to(tl.float32)
-      dsa = (dra * cs[None, :] + drb * sn[None, :]).to(tl.bfloat16)
-      dsb = (drb * cs[None, :] - dra * sn[None, :]).to(tl.bfloat16)
-      tl.store(DSTD + row * s_dstd + c[:, None] * (2 * H) + j[None, :], dsa, mask=rm & jm[None, :])
-      tl.store(DSTD + row * s_dstd + c[:, None] * (2 * H) + H + j[None, :], dsb, mask=rm & jm[None, :])
+      if H > 0:
+        j = tl.arange(0, HP)
+        jm = j < H
+        dra = tl.load(base + QK_K + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
+        drb = tl.load(base + QK_K + H + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
+        cs = tl.load(COS + t * H + j, mask=jm, other=0.0).to(tl.float32)
+        sn = tl.load(SIN + t * H + j, mask=jm, other=0.0).to(tl.float32)
+        dsa = (dra * cs[None, :] + drb * sn[None, :]).to(tl.bfloat16)
+        dsb = (drb * cs[None, :] - dra * sn[None, :]).to(tl.bfloat16)
+        tl.store(DSTD + row * s_dstd + c[:, None] * (2 * H) + j[None, :], dsa, mask=rm & jm[None, :])
+        tl.store(DSTD + row * s_dstd + c[:, None] * (2 * H) + H + j[None, :], dsb, mask=rm & jm[None, :])
     else:
       is_v = arm == 0
       vb = DV_IN + seq * sdv_b + t * sdv_t + head[:, None] * sdv_n
@@ -1081,7 +1082,7 @@ def _read_fwd_from_fb_kernel(
     T, key_eps, key_scale, static_scale, q_mult,
     N: tl.constexpr, NP: tl.constexpr, K: tl.constexpr, K1P: tl.constexpr,
     V: tl.constexpr, V0: tl.constexpr, V1: tl.constexpr,
-    H: tl.constexpr, HP: tl.constexpr, QW: tl.constexpr,
+    H: tl.constexpr, HP: tl.constexpr, QK_K: tl.constexpr, QW: tl.constexpr,
     K_TAIL_P: tl.constexpr, Q_TAIL_P: tl.constexpr,
 ):
   """Zero-spill 1-warp read forward consuming precomputed `(FB, INV_BUF)` for multi-tile `M`."""
@@ -1165,31 +1166,31 @@ def _read_fwd_from_fb_kernel(
       if arm_idx == 0:
         if t > 0:
           base = Q_SUB + row_q * (N * QW) + head[:, None] * QW
-          tl.store(base + k0[None, :], y0, mask=rm & km0[None, :])
-          if K > 64:
-            tl.store(base + k1[None, :], y1, mask=rm & km1[None, :])
+          tl.store(base + k0[None, :], y0, mask=rm & (k0 < QK_K)[None, :])
+          if K > 64 and QK_K > 64:
+            tl.store(base + k1[None, :], y1, mask=rm & (k1 < QK_K)[None, :])
           if H > 0:
-            tl.store(base + K + j[None, :], ra, mask=rm & jm[None, :])
-            tl.store(base + K + H + j[None, :], rb, mask=rm & jm[None, :])
-          if QW > K + 2 * H:
+            tl.store(base + QK_K + j[None, :], ra, mask=rm & jm[None, :])
+            tl.store(base + QK_K + H + j[None, :], rb, mask=rm & jm[None, :])
+          if QW > QK_K + 2 * H:
             zp = tl.arange(0, Q_TAIL_P)
-            tl.store(base + K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
-                     mask=rm & (zp[None, :] < QW - K - 2 * H))
+            tl.store(base + QK_K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
+                     mask=rm & (zp[None, :] < QW - QK_K - 2 * H))
         elif T > 1:
           _zero_qw_row(Q_SUB + row_pad * (N * QW) + head[:, None] * QW, rm, NP, QW)
       else:
         if t + 1 < T:
           base = K_SUB + row_k * (N * QW) + head[:, None] * QW
-          tl.store(base + k0[None, :], y0, mask=rm & km0[None, :])
-          if K > 64:
-            tl.store(base + k1[None, :], y1, mask=rm & km1[None, :])
+          tl.store(base + k0[None, :], y0, mask=rm & (k0 < QK_K)[None, :])
+          if K > 64 and QK_K > 64:
+            tl.store(base + k1[None, :], y1, mask=rm & (k1 < QK_K)[None, :])
           if H > 0:
-            tl.store(base + K + j[None, :], ra, mask=rm & jm[None, :])
-            tl.store(base + K + H + j[None, :], rb, mask=rm & jm[None, :])
-          if QW > K + 2 * H:
+            tl.store(base + QK_K + j[None, :], ra, mask=rm & jm[None, :])
+            tl.store(base + QK_K + H + j[None, :], rb, mask=rm & jm[None, :])
+          if QW > QK_K + 2 * H:
             zp = tl.arange(0, Q_TAIL_P)
-            tl.store(base + K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
-                     mask=rm & (zp[None, :] < QW - K - 2 * H))
+            tl.store(base + QK_K + 2 * H + zp[None, :], tl.zeros((NP, Q_TAIL_P), tl.bfloat16),
+                     mask=rm & (zp[None, :] < QW - QK_K - 2 * H))
         elif T > 1:
           _zero_qw_row(K_SUB + row_pad * (N * QW) + head[:, None] * QW, rm, NP, QW)
     else:
@@ -1229,7 +1230,7 @@ def _read_bwd_group_wide_from_fb_kernel(
     rows, T, key_eps, key_scale, static_scale, q_mult,
     N: tl.constexpr, K: tl.constexpr, K1P: tl.constexpr,
     V: tl.constexpr, V0: tl.constexpr, V1: tl.constexpr,
-    H: tl.constexpr, HP: tl.constexpr, CRP: tl.constexpr,
+    H: tl.constexpr, HP: tl.constexpr, QK_K: tl.constexpr, CRP: tl.constexpr,
 ):
   """Split-group wide read backward consuming precomputed `(FB, INV_BUF)` (no MShift/MNorm recompute)."""
   row = tl.program_id(0)
@@ -1294,14 +1295,14 @@ def _read_bwd_group_wide_from_fb_kernel(
     kb = DK_IN + seq * sdk_b + t * sdk_t + head[:, None] * sdk_n
     vm = (cm & ((is_q & (t > 0)) | ((~is_q) & (t + 1 < T))))[:, None]
     base = tl.where(is_q[:, None], qb, kb)
-    do0_b = (tl.load(base + k0[None, :], mask=vm & km0[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
+    do0_b = (tl.load(base + k0[None, :], mask=vm & (k0 < QK_K)[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
     if K > 64:
-      do1_b = (tl.load(base + k1[None, :], mask=vm & km1[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
+      do1_b = (tl.load(base + k1[None, :], mask=vm & (k1 < QK_K)[None, :], other=0.0).to(tl.float32) * qm[:, None]).to(tl.bfloat16)
     if H > 0:
       j = tl.arange(0, HP)
       jm = j < H
-      dra = tl.load(base + K + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
-      drb = tl.load(base + K + H + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
+      dra = tl.load(base + QK_K + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
+      drb = tl.load(base + QK_K + H + j[None, :], mask=vm & jm[None, :], other=0.0).to(tl.float32) * qm[:, None]
       cs = tl.load(COS + t * H + j, mask=jm, other=0.0).to(tl.float32)
       sn = tl.load(SIN + t * H + j, mask=jm, other=0.0).to(tl.float32)
       tl.store(DSTD + row * s_dstd + c[:, None] * (2 * H) + j[None, :], (dra * cs[None, :] + drb * sn[None, :]).to(tl.bfloat16), mask=rm & jm[None, :])
@@ -1493,13 +1494,15 @@ def _loom_read_fwd_op(
     c_qk: torch.Tensor, c_vo: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
   m, shift, std, up, gates = (_unit_inner(x) for x in (m, shift, std, up, gates))
   static_key, xb, c_qk, c_vo, cos, sin = (x.contiguous() for x in (static_key, xb, c_qk, c_vo, cos, sin))
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qk_k = k - s if rope_overwrite else k
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   q_sub = m.new_empty((batch, t_attn, n, qw))
   k_sub = m.new_empty((batch, t_attn, n, qw))
   v_sub = m.new_empty((batch, t_attn, n, qw))
@@ -1511,9 +1514,9 @@ def _loom_read_fwd_op(
       q_sub, k_sub, v_sub, o_m,
       t, eps, key_eps, key_scale, static_scale, q_mult,
       N=n, NP=kl._pow2(n), K=k, K1P=cfg.k1p, V=v, V0=cfg.v0, V1=cfg.v1,
-      H=s // 2, HP=kl._pow2(max(1, s // 2)), QW=qw,
+      H=s // 2, HP=kl._pow2(max(1, s // 2)), QK_K=qk_k, QW=qw,
       K_TAIL_P=max(8, kl._pow2(max(1, qw - k))),
-      Q_TAIL_P=max(8, kl._pow2(max(1, qw - k - s))),
+      Q_TAIL_P=max(8, kl._pow2(max(1, qw - qk_k - s))),
       num_warps=cfg.read_fwd_warps,
   )
   return q_sub, k_sub, v_sub, o_m
@@ -1524,11 +1527,12 @@ def _(
     m, shift, std, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ):
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   return (
       m.new_empty((batch, t_attn, n, qw)),
       m.new_empty((batch, t_attn, n, qw)),
@@ -1544,13 +1548,15 @@ def _loom_read_fwd_fb_op(
     c_qk: torch.Tensor, c_vo: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
   m, shift, std, up, gates = (_unit_inner(x) for x in (m, shift, std, up, gates))
   static_key, xb, c_qk, c_vo, cos, sin = (x.contiguous() for x in (static_key, xb, c_qk, c_vo, cos, sin))
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qk_k = k - s if rope_overwrite else k
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   q_sub = m.new_empty((batch, t_attn, n, qw))
   k_sub = m.new_empty((batch, t_attn, n, qw))
   v_sub = m.new_empty((batch, t_attn, n, qw))
@@ -1573,9 +1579,9 @@ def _loom_read_fwd_fb_op(
       q_sub, k_sub, v_sub, o_m,
       t, key_eps, key_scale, static_scale, q_mult,
       N=n, NP=kl._pow2(n), K=k, K1P=cfg.k1p, V=v, V0=cfg.v0, V1=cfg.v1,
-      H=s // 2, HP=kl._pow2(max(1, s // 2)), QW=qw,
+      H=s // 2, HP=kl._pow2(max(1, s // 2)), QK_K=qk_k, QW=qw,
       K_TAIL_P=max(8, kl._pow2(max(1, qw - k))),
-      Q_TAIL_P=max(8, kl._pow2(max(1, qw - k - s))),
+      Q_TAIL_P=max(8, kl._pow2(max(1, qw - qk_k - s))),
       num_warps=cfg.read_fwd_fb_warps,
   )
   return q_sub, k_sub, v_sub, o_m, fb, s_buf, inv_buf
@@ -1586,11 +1592,12 @@ def _(
     m, shift, std, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ):
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   return (
       m.new_empty((batch, t_attn, n, qw)),
       m.new_empty((batch, t_attn, n, qw)),
@@ -1610,9 +1617,11 @@ def _run_read_bwd_from_fb(
     cos: torch.Tensor, sin: torch.Tensor,
     batch: int, n: int, k: int, v: int, s: int,
     key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ):
   rows = m.shape[0]
   t = rows // batch
+  qk_k = k - s if rope_overwrite else k
   cfg = _select_kernel_config(n, k, v)
   dstd = m.new_empty((rows, 2 * n * s))
   dmt_g = m.new_empty((2 * rows, k * v))
@@ -1635,7 +1644,7 @@ def _run_read_bwd_from_fb(
       dsk_rows, dsk_rows.stride(0), dc_rows,
       rows, t, key_eps, key_scale, static_scale, q_mult,
       N=n, K=k, K1P=cfg.k1p, V=v, V0=cfg.v0, V1=cfg.v1,
-      H=s // 2, HP=kl._pow2(max(1, s // 2)), CRP=kl._pow2(2 * n),
+      H=s // 2, HP=kl._pow2(max(1, s // 2)), QK_K=qk_k, CRP=kl._pow2(2 * n),
       num_warps=cfg.read_bwd_fb_warps, num_stages=2,
   )
   r = _MSHIFT_BWD_ROWS
@@ -1662,6 +1671,7 @@ def _loom_read_bwd_fb_op(
     cos: torch.Tensor, sin: torch.Tensor,
     batch: int, n: int, k: int, v: int, s: int,
     key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -1677,6 +1687,7 @@ def _loom_read_bwd_fb_op(
       dq_sub, dk_sub, dv_sub, do_m, m, fb, s_buf, inv_buf, up, gates,
       static_key, xb, c_qk, c_vo, cos, sin,
       batch, n, k, v, s, key_eps, key_scale, static_scale, q_mult,
+      rope_overwrite=rope_overwrite,
   )
 
 
@@ -1686,6 +1697,7 @@ def _(
     m, fb, s_buf, inv_buf, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
     batch: int, n: int, k: int, v: int, s: int,
     key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ):
   rows = m.shape[0]
   return (
@@ -1703,6 +1715,7 @@ def _loom_read_bwd_op(
     cos: torch.Tensor, sin: torch.Tensor,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -1711,6 +1724,7 @@ def _loom_read_bwd_op(
   static_key, xb, c_qk, c_vo, cos, sin = (x.contiguous() for x in (static_key, xb, c_qk, c_vo, cos, sin))
   rows = m.shape[0]
   t = rows // batch
+  qk_k = k - s if rope_overwrite else k
   cfg = _select_kernel_config(n, k, v)
 
   if t > 1:
@@ -1733,6 +1747,7 @@ def _loom_read_bwd_op(
         dq_sub, dk_sub, dv_sub, do_m, m, fb, s_buf, inv_buf, up, gates,
         static_key, xb, c_qk, c_vo, cos, sin,
         batch, n, k, v, s, key_eps, key_scale, static_scale, q_mult,
+        rope_overwrite=rope_overwrite,
     )
 
   dstd = m.new_empty((rows, 2 * n * s))
@@ -1758,7 +1773,7 @@ def _loom_read_bwd_op(
         dsk_rows, dsk_rows.stride(0), dc_rows,
         rows, t, eps, key_eps, key_scale, static_scale, q_mult,
         SUB=1, N=n, K=k, K1P=cfg.k1p, V=v, V0=cfg.v0, V1=cfg.v1,
-        H=s // 2, HP=kl._pow2(max(1, s // 2)), CR=2 * n, CRP=kl._pow2(2 * n),
+        H=s // 2, HP=kl._pow2(max(1, s // 2)), QK_K=qk_k, CR=2 * n, CRP=kl._pow2(2 * n),
         num_warps=2, num_stages=1,
     )
   else:
@@ -1776,7 +1791,7 @@ def _loom_read_bwd_op(
         dsk_rows, dsk_rows.stride(0), dc_rows,
         rows, t, eps, key_eps, key_scale, static_scale, q_mult,
         SUB=sub, N=n, K=k, K1P=cfg.k1p, V=v, V0=cfg.v0, V1=cfg.v1,
-        H=s // 2, HP=kl._pow2(max(1, s // 2)), CR=cr, CRP=kl._pow2(cr),
+        H=s // 2, HP=kl._pow2(max(1, s // 2)), QK_K=qk_k, CR=cr, CRP=kl._pow2(cr),
         num_warps=4,
     )
 
@@ -1803,6 +1818,7 @@ def _(
     m, shift, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
+    rope_overwrite: bool = False,
 ):
   rows = m.shape[0]
   return (
@@ -1820,11 +1836,11 @@ def _loom_read_setup(ctx, inputs, output):
 
 def _loom_read_backward(ctx, dq_sub, dk_sub, dv_sub, do_m):
   m, shift, up, gates, static_key, xb, c_qk, c_vo, cos, sin = ctx.saved_tensors
-  batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult = ctx.meta
+  batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult, rope_overwrite = ctx.meta
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   if dq_sub is None:
     dq_sub = m.new_zeros((batch, t_attn, n, qw))
   if dk_sub is None:
@@ -1836,11 +1852,11 @@ def _loom_read_backward(ctx, dq_sub, dk_sub, dv_sub, do_m):
   dm, dshift, dstd, dup, dgates, dstatic_key, dxb, dc_qk, dc_vo = _loom_read_bwd_op(
       dq_sub, dk_sub, dv_sub, do_m,
       m, shift, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
-      batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult,
+      batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult, rope_overwrite,
   )
   return (
       dm, dshift, dstd, dup, dgates, dstatic_key, dxb, dc_qk, dc_vo, None, None,
-      None, None, None, None, None, None, None, None, None, None,
+      None, None, None, None, None, None, None, None, None, None, None,
   )
 
 
@@ -1856,11 +1872,11 @@ def _loom_read_fb_setup(ctx, inputs, output):
 
 def _loom_read_fb_backward(ctx, dq_sub, dk_sub, dv_sub, do_m, _dfb, _ds_buf, _dinv_buf):
   m, fb, s_buf, inv_buf, up, gates, static_key, xb, c_qk, c_vo, cos, sin = ctx.saved_tensors
-  batch, n, k, v, s, _eps, key_eps, key_scale, static_scale, q_mult = ctx.meta
+  batch, n, k, v, s, _eps, key_eps, key_scale, static_scale, q_mult, rope_overwrite = ctx.meta
   rows = m.shape[0]
   t = rows // batch
   t_attn = t if t > 1 else 0
-  qw = _fa_head_dim(k, s)
+  qw = _fa_head_dim(k, s, rope_overwrite=rope_overwrite)
   if dq_sub is None:
     dq_sub = m.new_zeros((batch, t_attn, n, qw))
   if dk_sub is None:
@@ -1872,11 +1888,11 @@ def _loom_read_fb_backward(ctx, dq_sub, dk_sub, dv_sub, do_m, _dfb, _ds_buf, _di
   dm, dshift, dstd, dup, dgates, dstatic_key, dxb, dc_qk, dc_vo = _loom_read_bwd_fb_op(
       dq_sub, dk_sub, dv_sub, do_m,
       m, fb, s_buf, inv_buf, up, gates, static_key, xb, c_qk, c_vo, cos, sin,
-      batch, n, k, v, s, key_eps, key_scale, static_scale, q_mult,
+      batch, n, k, v, s, key_eps, key_scale, static_scale, q_mult, rope_overwrite,
   )
   return (
       dm, dshift, dstd, dup, dgates, dstatic_key, dxb, dc_qk, dc_vo, None, None,
-      None, None, None, None, None, None, None, None, None, None,
+      None, None, None, None, None, None, None, None, None, None, None,
   )
 
 
@@ -1898,6 +1914,7 @@ def loom_read_triton(
     batch: int, n: int, k: int, v: int, s: int,
     eps: float, key_eps: float, key_scale: float, static_scale: float, q_mult: float,
     cache_fb: bool = False,
+    rope_overwrite: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
   """Autograd + `torch.compile`-enabled fused Triton MShift + MNorm + 4-arm MRead + RoPE."""
   dt = m.dtype
@@ -1905,10 +1922,10 @@ def loom_read_triton(
   if cache_fb and torch.is_grad_enabled() and cfg.use_fb_read:
     q_sub, k_sub, v_sub, o_m, _fb, _s_buf, _inv_buf = _loom_read_fwd_fb_op(
         m, shift, std, up, gates, static_key.to(dt), xb.to(dt), c_qk.to(dt), c_vo.to(dt), cos, sin,
-        batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult,
+        batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult, rope_overwrite,
     )
     return q_sub, k_sub, v_sub, o_m
   return _loom_read_fwd_op(
       m, shift, std, up, gates, static_key.to(dt), xb.to(dt), c_qk.to(dt), c_vo.to(dt), cos, sin,
-      batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult,
+      batch, n, k, v, s, eps, key_eps, key_scale, static_scale, q_mult, rope_overwrite,
   )

@@ -627,6 +627,7 @@ class FastLoomFormer(_LlamaBase):
     c = hf.config
     m = hf.model
     self.kd, self.vd, self.s = c.head_dim, c.d_k, c.rope_dim
+    self.rope_overwrite = bool(getattr(c, "rope_overwrite", False))
     self.key_eps, self.write_eps, self.key_scale = c.read_key_eps, c.write_eps, c.read_key_scale
     self.static_scale = 1.1 / c.static_read_gate_init
 
@@ -640,8 +641,8 @@ class FastLoomFormer(_LlamaBase):
     self.register_buffer("rope_cos", cos, persistent=False)
     self.register_buffer("rope_sin", sin, persistent=False)
 
-    # Generic Triton kernel requires head_dim >= 16 and BF16
-    self.kernels = USE_KERNELS and self.embed.dtype == torch.bfloat16 and self.kd >= 16
+    # Generic Triton kernel requires head_dim >= 16, BF16, and standard concatenated RoPE
+    self.kernels = USE_KERNELS and self.embed.dtype == torch.bfloat16 and self.kd >= 16 and not self.rope_overwrite
 
     self.layers = nn.ModuleList()
     for layer in m.layers:
@@ -691,8 +692,9 @@ class FastLoomFormer(_LlamaBase):
       self.layers.append(p)
 
   def new_state(self, batch: int, max_len: int, layout: str = "rows") -> PaddedState:
+    qk_dim = self.kd if self.rope_overwrite else self.kd + self.s
     return PaddedState(
-        len(self.layers), batch, self.n, max_len, self.kd + self.s, self.kd, (self.kd, self.vd),
+        len(self.layers), batch, self.n, max_len, qk_dim, self.kd, (self.kd, self.vd),
         dtype=self.embed.dtype, device=self.embed.device, layout=layout,
     )
 
@@ -727,10 +729,11 @@ class FastLoomFormer(_LlamaBase):
     reads = torch.matmul(mixed, keys.to(M.dtype).flatten(2, 3).transpose(-1, -2))
     reads = (reads.float() * inv[..., None, None]).transpose(-1, -2).unflatten(-2, (4, n))
     q_loc, k_loc, value, local_o = reads.unbind(2)
-    q = torch.cat(((q_loc * p.qk_scale).to(dt), self._heads(q_std)), dim=-1)
-    k = torch.cat(((k_loc * p.qk_scale).to(dt), self._heads(k_std)), dim=-1)
-    q = _rope_tail(q, kd, cos, sin) / torch.tensor(math.sqrt(self.hd), dtype=dt)
-    k = _rope_tail(k, kd, cos, sin)
+    qk_k = kd - self.s if self.rope_overwrite else kd
+    q = torch.cat(((q_loc[..., :qk_k] * p.qk_scale).to(dt), self._heads(q_std)), dim=-1)
+    k = torch.cat(((k_loc[..., :qk_k] * p.qk_scale).to(dt), self._heads(k_std)), dim=-1)
+    q = _rope_tail(q, qk_k, cos, sin) / torch.tensor(math.sqrt(self.hd), dtype=dt)
+    k = _rope_tail(k, qk_k, cos, sin)
     value, local_o = (value * p.vo_scale).to(dt).contiguous(), (local_o * p.vo_scale).to(dt)
     if decode:
       y = attend_and_append(q[:, 0], state.k(i), state.v(i), k[:, 0], value[:, 0], state.pos, lengths, True, state.layout)[:, None]

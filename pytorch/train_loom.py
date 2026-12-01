@@ -20,8 +20,8 @@ Examples:
   torchrun --standalone --nproc_per_node=8 pytorch/train_loom.py --config pytorch/configs/loomformer_160m.yml --no-loom \
       --out-dir pytorch/runs/llama_162m_2b_seq4096_b128
 
-  # 3. Override any hyperparameter on the fly (e.g. FA2 HEADDIM=96 alignment on 2.8B):
-  torchrun --standalone --nproc_per_node=8 pytorch/train_loom.py --config pytorch/configs/loomformer_2p8b.yml --rope-dim 16
+  # 3. Keep exact paper dims/params while aligning FlashAttention-2 HEADDIM buckets with Llama (`--rope-overwrite`):
+  torchrun --standalone --nproc_per_node=8 pytorch/train_loom.py --config pytorch/configs/loomformer_160m.yml --rope-overwrite
 """
 import argparse
 from contextlib import nullcontext
@@ -239,6 +239,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
   p.add_argument("--d-k", type=int, default=0, help="Override Loom memory width d_k (0 = use preset)")
   p.add_argument("--d-r", type=int, default=0, help="Override Loom read bottleneck d_r (0 = use preset)")
   p.add_argument("--rope-dim", type=int, default=0, help="Override Loom RoPE width r (0 = use preset)")
+  p.add_argument(
+      "--rope-overwrite",
+      action=argparse.BooleanOptionalAction,
+      default=False,
+      help="Overwrite the last r dims of Q/K with RoPE instead of concatenating (keeps Q/K/V width = head_dim for FA2 bucket alignment)",
+  )
   p.add_argument("--situ-beta1", type=float, default=0.0)
   p.add_argument("--situ-beta2", type=float, default=0.0)
   p.add_argument("--init-std", type=float, default=0.0, help="Override initializer_range (0 = use preset)")
@@ -347,6 +353,8 @@ def build_model_config_from_args(args: argparse.Namespace):
       if args.rope_dim % 2 != 0:
         raise ValueError(f"rope_dim ({args.rope_dim}) must be even.")
       extra_cfg["rope_dim"] = args.rope_dim
+    if args.rope_overwrite:
+      extra_cfg["rope_overwrite"] = True
     if args.ffn_m_dim > 0:
       extra_cfg["ffn_m_dim"] = args.ffn_m_dim
     if args.last_ffn_x_dim > 0:
@@ -483,6 +491,7 @@ def main(argv: Optional[List[str]] = None) -> Dict:
         f"Config: D={config.hidden_size}, L={config.num_hidden_layers}, n={config.num_attention_heads}, "
         f"d={config.head_dim}, ffn_x={config.intermediate_size}"
         + (f", ffn_m={config.ffn_m_dim}, last_ffn_x={config.last_ffn_x_dim}, d_k={config.d_k}, d_r={config.d_r}, r={config.rope_dim}"
+           + (", rope_overwrite=True" if config.rope_overwrite else "")
            if config.loom_enabled else "")
     )
     log_print(

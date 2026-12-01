@@ -544,15 +544,15 @@ class LoomTrainingTest(unittest.TestCase):
     # Verify explicit CLI flags override YAML defaults (including boolean toggles and model overrides)
     yml_2p8b = os.path.join(cfg_dir, "loomformer_2p8b.yml")
     args_ov = parse_args([
-        "--config", yml_2p8b, "--rope-dim", "16", "--steps", "10", "--no-compile", "--no-grad-checkpoint",
+        "--config", yml_2p8b, "--steps", "10", "--no-compile", "--no-grad-checkpoint", "--rope-overwrite",
     ])
-    self.assertEqual(args_ov.rope_dim, 16)
     self.assertEqual(args_ov.steps, 10)
     self.assertFalse(args_ov.compile)
     self.assertFalse(args_ov.grad_checkpoint)
+    self.assertTrue(args_ov.rope_overwrite)
     cfg_ov = build_model_config_from_args(args_ov)
-    self.assertEqual(cfg_ov.rope_dim, 16)
-    self.assertEqual(cfg_ov.head_dim + cfg_ov.rope_dim, 96)
+    self.assertTrue(cfg_ov.rope_overwrite)
+    self.assertEqual(cfg_ov.qk_dim, cfg_ov.head_dim)
 
     # Verify inconsistent `hidden_size != num_heads * head_dim` raises ValueError
     with self.assertRaises(ValueError):
@@ -564,6 +564,73 @@ class LoomTrainingTest(unittest.TestCase):
     # Consistent simultaneous override succeeds
     cfg_ok = build_model_config_from_args(parse_args(["--config", yml_2p8b, "--num-heads", "16", "--head-dim", "160"]))
     self.assertEqual((cfg_ok.hidden_size, cfg_ok.num_attention_heads, cfg_ok.head_dim), (2560, 16, 160))
+
+    # Verify `--rope-overwrite` keeps Q/K width = head_dim without changing parameter count
+    args_ro = parse_args(["--config", os.path.join(cfg_dir, "loomformer_large.yml"), "--rope-overwrite"])
+    self.assertTrue(args_ro.rope_overwrite)
+    cfg_ro = build_model_config_from_args(args_ro)
+    self.assertTrue(cfg_ro.rope_overwrite)
+    self.assertEqual(cfg_ro.qk_dim, cfg_ro.head_dim)
+    with torch.device("meta"):
+      self.assertEqual(count_parameters(LoomFormerForCausalLM(cfg_ro))["total"], 777_849_500)
+
+  def test_rope_overwrite_triton_compile_and_inference(self):
+    """Verify `--rope-overwrite` (RoPE overwrites tail r dims of Q/K, V stays full head_dim) parity across inline & FB paths."""
+    if not torch.cuda.is_available():
+      self.skipTest("CUDA required for rope_overwrite Triton test.")
+
+    from training.configs import build_preset_config
+    from training.triton_ops import _fa_head_dim
+
+    for preset, expected_qw in (("160m", 64), ("large", 96), ("xl", 96), ("2.8b", 96)):
+      torch._dynamo.reset()
+      cfg = build_preset_config(
+          preset, loom_enabled=True, vocab_size=512, num_hidden_layers=2,
+          intermediate_size=1024, ffn_m_dim=512, last_ffn_x_dim=1280, rope_overwrite=True,
+      )
+      self.assertEqual(cfg.qk_dim, cfg.head_dim)
+      self.assertEqual(_fa_head_dim(cfg.head_dim, cfg.rope_dim, rope_overwrite=True), expected_qw)
+
+      torch.manual_seed(123)
+      model = LoomFormerForCausalLM(cfg).cuda().train()
+      with torch.no_grad():
+        for name, p in model.named_parameters():
+          if any(tag in name for tag in ("W_rg", "W_sg", "q_bar")):
+            p.add_(0.05 * torch.randn_like(p))
+      ids = torch.randint(1, cfg.vocab_size, (2, 128), device="cuda")
+      targets = torch.randint(1, cfg.vocab_size, (2, 128), device="cuda")
+
+      model.zero_grad(set_to_none=True)
+      with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        logits_ref = model(ids, use_cache=False).logits
+        loss_ref = F.cross_entropy(logits_ref.flatten(0, 1), targets.flatten())
+      loss_ref.backward()
+      grads_ref = {k: p.grad.detach().clone().float() for k, p in model.named_parameters() if p.grad is not None}
+
+      tm = build_train_model(model, grad_checkpoint=True).train()
+      def _step(x, y):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+          return F.cross_entropy(tm(x).flatten(0, 1), y.flatten())
+      exp = torch._dynamo.explain(_step)(ids, targets)
+      self.assertEqual(exp.graph_break_count, 0, f"Unexpected Dynamo breaks in {preset} rope_overwrite: {exp.break_reasons}")
+
+      compiled = torch.compile(tm)
+      model.zero_grad(set_to_none=True)
+      with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        logits_tri = compiled(ids)
+        loss_tri = F.cross_entropy(logits_tri.flatten(0, 1), targets.flatten())
+      loss_tri.backward()
+      self.assertLess(abs(loss_ref.item() - loss_tri.item()), 2.5e-3)
+      self.assertLess(_mean_kl(logits_ref, logits_tri), 1e-4)
+      for k, gr in grads_ref.items():
+        gt = dict(model.named_parameters())[k].grad.detach().float()
+        self.assertTrue(torch.isfinite(gt).all(), f"Non-finite rope_overwrite grad in {preset}/{k}")
+        if gr.norm().item() > 1e-5 and gr.numel() > 1:
+          cos = F.cosine_similarity(gt.flatten()[None], gr.flatten()[None]).item()
+          self.assertGreater(cos, 0.99, f"Low rope_overwrite grad cosine {cos:.5f} in {preset}/{k}")
+
+      align = verify_inference_alignment(model, seq_len=128, prefill_len=96, batch_size=2)
+      self.assertLess(align["kl_train_vs_fast_full"], 5e-4, f"{preset} rope_overwrite alignment KL too high: {align}")
 
 
 if __name__ == "__main__":

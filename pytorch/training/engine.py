@@ -111,6 +111,7 @@ class FastLoomLayer(_FastDecoderLayerBase):
     self.head_dim = config.head_dim
     self.d_k = config.d_k
     self.rope_dim = config.rope_dim
+    self.rope_overwrite = bool(config.rope_overwrite)
     self.d_r = config.d_r
     self._cache_read_fb = cache_read_fb
 
@@ -161,6 +162,7 @@ class FastLoomLayer(_FastDecoderLayerBase):
         b, num_heads, head_dim, d_k, rope_dim,
         attn.eps, attn.key_eps, attn.key_scale, 1.1 / attn.static_init, 1.0 / attn.logit_scale,
         cache_fb=self._cache_read_fb,
+        rope_overwrite=self.rope_overwrite,
     )
     attn_heads = strict_causal_attention_add_train(q_sub, k_sub, v_sub, o_m, b, t, num_heads, head_dim)
     dx = attn.W_o(attn_heads)

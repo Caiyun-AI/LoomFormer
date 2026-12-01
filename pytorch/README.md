@@ -70,9 +70,9 @@ torchrun --standalone --nproc_per_node=8 pytorch/train_loom.py \
   --config pytorch/configs/loomformer_160m.yml --no-loom \
   --out-dir pytorch/runs/llama_162m_2b_seq4096_b128
 
-# Optional: override any YAML field on the CLI (e.g. FA2 HEADDIM=96 alignment on 2.8B via `--rope-dim 16`)
+# Optional: keep exact paper dimensions & params while aligning FA2 HEADDIM buckets with Llama (`--rope-overwrite`)
 torchrun --standalone --nproc_per_node=8 pytorch/train_loom.py \
-  --config pytorch/configs/loomformer_2p8b.yml --rope-dim 16
+  --config pytorch/configs/loomformer_160m.yml --rope-overwrite
 
 # Plot comparison curves (by tokens, step, or wall-clock time)
 python pytorch/plot_curves.py \
@@ -90,24 +90,24 @@ After training completes, `--verify-inference` (enabled by default) converts the
 Measured on `8×A800-80GB` (`seq_len=4096`, `batch_size=128`, `--compile`, `--grad-checkpoint`, BF16) with shape-adaptive Triton kernel dispatch (`_select_kernel_config` in `training/triton_ops.py`). Throughput and Peak Mem are reported relative to the parameter-matched Llama baseline (`100%`):
 
 
-| Model                                            | Params  | FA2 Bucket (`Llama → Loom`) | Throughput (`vs. Llama`) | Peak Mem (`vs. Llama`) |
-| ------------------------------------------------ | ------- | --------------------------- | ------------------------ | ---------------------- |
-| **LoomLlama-162M**                               | 162.22M | `64 → 96`                   | **76.0%**                | 107.6%                 |
-| **LoomLlama-162M*** (`n=16, d=48, r=16`)         | 162.20M | `64 → 64`                   | **77.8%**                | 106.1%                 |
-| **LoomFormer-Medium**                            | 432.11M | `96 → 96`                   | **91.1%**                | 114.8%                 |
-| **LoomFormer-Large**                             | 777.85M | `96 → 128`                  | **84.5%**                | 119.3%                 |
-| **LoomFormer-Large*** (`D=1280, n=16, d=80, r=16`) | 777.89M | `96 → 96`                 | **86.7%**                | 114.5%                 |
-| **LoomFormer-XL**                                | 1.432B  | `96 → 128`                  | **83.3%**                | 114.1%                 |
-| **LoomFormer-XL*** (`D=1600, n=20, d=80, r=16`)  | 1.432B  | `96 → 96`                   | **85.2%**                | 110.1%                 |
-| **LoomFormer-2.8B** (`r=20`)                     | 2.774B  | `96 → 128`                  | **84.8%**                | 108.7%                 |
-| **LoomFormer-2.8B*** (`r=16`)                    | 2.757B  | `96 → 96`                   | **88.8%**                | 108.2%                 |
+| Model                                       | Params  | FA2 Bucket (`Llama → Loom`) | Throughput (`vs. Llama`) | Peak Mem (`vs. Llama`) |
+| ------------------------------------------- | ------- | --------------------------- | ------------------------ | ---------------------- |
+| **LoomLlama-162M**                          | 162.22M | `64 → 96`                   | **76.0%**                | 107.6%                 |
+| **LoomLlama-162M** (`--rope-overwrite`)     | 162.22M | `64 → 64`                   | **84.3%**                | 107.6%                 |
+| **LoomFormer-Medium**                       | 432.11M | `96 → 96`                   | **91.1%**                | 114.8%                 |
+| **LoomFormer-Large**                        | 777.85M | `96 → 128`                  | **84.5%**                | 119.3%                 |
+| **LoomFormer-Large** (`--rope-overwrite`)   | 777.85M | `96 → 96`                   | **88.5%**                | 119.3%                 |
+| **LoomFormer-XL**                           | 1.432B  | `96 → 128`                  | **83.3%**                | 114.1%                 |
+| **LoomFormer-XL** (`--rope-overwrite`)      | 1.432B  | `96 → 96`                   | **86.4%**                | 114.1%                 |
+| **LoomFormer-2.8B** (`r=20`)                | 2.774B  | `96 → 128`                  | **84.8%**                | 108.7%                 |
+| **LoomFormer-2.8B*** (`r=16`)               | 2.757B  | `96 → 96`                   | **88.8%**                | 108.2%                 |
 
 
-*Tip — FlashAttention-2 `HEADDIM` bucket alignment:* The default YAMLs in `configs/` preserve the exact paper architectures, and every row above is measured against the **unchanged** paper Llama baseline at that scale. When training LoomFormer on GPUs, you can adjust only LoomFormer's `(n, d, r)` (keeping `n` and `L` unchanged and re-matching total parameters via FFN width when `d` changes) so that `d + r` stays within the same native FlashAttention-2 `HEADDIM` bucket (`64 / 96 / 128`) as Llama—reducing attention-kernel overhead and peak memory with minimal expected impact on final loss (e.g., `162M` `76.0% → 77.8%`, `Large` `84.5% → 86.7%` and `-4.8 pp` peak mem, `XL` `83.3% → 85.2%` and `-4.0 pp` peak mem, `2.8B` `84.8% → 88.8%`).
+*Tip — FlashAttention-2 `HEADDIM` bucket alignment:* The default YAMLs in `configs/` preserve the exact paper architectures (`Q / K` concatenate `rope_dim = r` onto `head_dim = d`, yielding width `d + r`), and every row above is measured against the **unchanged** paper Llama baseline at that scale. On `162M`, `Large`, and `XL` (where `d` is already a native bucket boundary `64` or `96`), passing `--rope-overwrite` keeps `D, L, n, d, d_k, d_r, r`, FFN widths, and total parameter count 100% identical to the paper config while overwriting the trailing `r` dims of `q_tilde / k_tilde` with RoPE (leaving `V` at full width `d`), aligning `Q / K / V` to the same FA2 bucket (`64 / 96`) as Llama (`162M` `76.0% → 84.3%`, `Large` `84.5% → 88.5%`, `XL` `83.3% → 86.4%`). `Medium` is already aligned (`75 + 18 = 93 ≤ 96`), and on `2.8B` (`d = 80`) passing `--rope-dim 16` directly aligns `d + r = 96` to bucket `96` (`84.8% → 88.8%`).
 
-**FineWeb 2B-token validation (**`160m`**,** `T=4096, B=128`**):** **LoomLlama-162M** achieves **3.2696** val loss / **26.30** PPL (−0.202 loss vs. Llama-162M **3.4711** / **32.17**; `KL = 1.34e-4` against `fast_inference` prefill + decode):
+**FineWeb 2B-token validation (**`160m`**,** `T=4096, B=128, grad_checkpoint=False`**):** **LoomLlama-162M** achieves **3.2748** val loss / **26.44** PPL (−0.196 loss vs. Llama-162M **3.4711** / **32.17**; `KL = 1.21e-4` against `fast_inference` prefill + decode). Enabling **`--rope-overwrite`** reaches **3.2790** val loss / **26.55** PPL (**+0.0042** vs. original concatenation, retaining **97.9%** of Loom's gain over Llama; `KL = 1.65e-4`), while cutting wall-clock time from **34.3m** (`972k tok/s`) to **31.1m** (`1,071k tok/s`, **+10.2% faster** / **85.0%** of Llama) and saving **2.3 GB/GPU** peak memory:
 
-![162M Llama vs LoomLlama Training & Validation Loss on 2B FineWeb Tokens (T=4096, B=128)](../assets/pytorch_train_162m_2b.png)
+![162M Llama vs LoomLlama vs LoomLlama --rope-overwrite Training & Validation Loss on 2B FineWeb Tokens (T=4096, B=128)](../assets/pytorch_train_162m_2b.png)
 
 ---
 

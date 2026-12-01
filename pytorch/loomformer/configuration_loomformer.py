@@ -28,6 +28,7 @@ class LoomFormerConfig(PretrainedConfig):
       d_k: int = 32,
       d_r: int = 256,
       rope_dim: int = 24,
+      rope_overwrite: bool = False,
       ffn_m_dim: int = 1539,
       read_key_eps: float = 1e-4,
       read_key_scale: float = 0.1,
@@ -64,6 +65,7 @@ class LoomFormerConfig(PretrainedConfig):
     self.d_k = d_k
     self.d_r = d_r
     self.rope_dim = rope_dim
+    self.rope_overwrite = rope_overwrite
     self.ffn_m_dim = ffn_m_dim
     self.read_key_eps = read_key_eps
     self.read_key_scale = read_key_scale
@@ -83,6 +85,8 @@ class LoomFormerConfig(PretrainedConfig):
     assert num_attention_heads * head_dim == hidden_size, "hidden_size must equal num_attention_heads * head_dim"
     if loom_enabled:
       assert rope_dim % 2 == 0, "rope_dim must be even"
+      if rope_overwrite:
+        assert 0 <= rope_dim <= head_dim, "rope_dim must be <= head_dim when rope_overwrite=True"
     else:
       assert (head_dim - mha_nope_dim) % 2 == 0, "head_dim - mha_nope_dim must be even"
     super().__init__(
@@ -94,7 +98,9 @@ class LoomFormerConfig(PretrainedConfig):
 
   @property
   def qk_dim(self) -> int:
-    return self.head_dim + self.rope_dim if self.loom_enabled else self.head_dim
+    if not self.loom_enabled:
+      return self.head_dim
+    return self.head_dim if self.rope_overwrite else self.head_dim + self.rope_dim
 
   def ffn_x_dim_of(self, layer_idx: int) -> int:
     if self.loom_enabled and layer_idx == self.num_hidden_layers - 1:

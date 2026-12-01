@@ -172,6 +172,7 @@ class LoomMHA(nn.Module):
     head_dim, d_k, d_r, rope_dim = config.head_dim, config.d_k, config.d_r, config.rope_dim
     self.layer_idx = layer_idx
     self.num_heads, self.head_dim, self.d_k, self.rope_dim = num_heads, head_dim, d_k, rope_dim
+    self.rope_overwrite = bool(config.rope_overwrite)
     self.eps = config.rms_norm_eps
     self.key_eps = config.read_key_eps
     self.key_scale = config.read_key_scale
@@ -227,8 +228,13 @@ class LoomMHA(nn.Module):
 
     q_rope = RotaryEmbedding.apply(split_heads(self.W_q(x), self.num_heads), cos, sin)
     k_rope = RotaryEmbedding.apply(split_heads(self.W_k(x), self.num_heads), cos, sin)
-    q = torch.cat((q_tilde, q_rope), dim=-1) / torch.tensor(self.logit_scale, dtype=x.dtype)
-    k = torch.cat((k_tilde, k_rope), dim=-1)
+    if self.rope_overwrite:
+      qk_content = self.head_dim - self.rope_dim
+      q = torch.cat((q_tilde[..., :qk_content], q_rope), dim=-1) / torch.tensor(self.logit_scale, dtype=x.dtype)
+      k = torch.cat((k_tilde[..., :qk_content], k_rope), dim=-1)
+    else:
+      q = torch.cat((q_tilde, q_rope), dim=-1) / torch.tensor(self.logit_scale, dtype=x.dtype)
+      k = torch.cat((k_tilde, k_rope), dim=-1)
 
     if past_key_value is not None:
       k_all, v_all = (
