@@ -16,6 +16,7 @@ class LoomConfig:
   loom_d_k: int = 32
   loom_d_r: int = 256
   loom_rope_dim: int = 18
+  rope_overwrite: bool = False
   loom_ffn_m_dim: int = 1128
   loom_last_ffn_x_dim: int = 3904
   loom_pallas: bool = True
@@ -40,6 +41,9 @@ class LoomConfig:
   loom_situ_beta2: float = 0.0
   loom_logits_bf16_dot_fp32_out: bool = False
 
+  def qk_nope_dim(self, head_dim: int) -> int:
+    return head_dim - self.loom_rope_dim if self.rope_overwrite else head_dim
+
   def validate(self, num_heads: int, head_dim: int, emb_dim: int) -> None:
     if self.loom_backbone not in ("llama", "pythia"):
       raise ValueError(f"loom_backbone must be 'llama' or 'pythia', got {self.loom_backbone!r}")
@@ -51,6 +55,10 @@ class LoomConfig:
         raise ValueError(f"{name} must be a positive integer, got {val!r}")
     if self.loom_rope_dim % 2 != 0:
       raise ValueError(f"loom_rope_dim must be even, got {self.loom_rope_dim}")
+    if not isinstance(self.rope_overwrite, bool):
+      raise ValueError(f"rope_overwrite must be bool, got {self.rope_overwrite!r}")
+    if self.rope_overwrite and self.loom_rope_dim > head_dim:
+      raise ValueError("rope_overwrite requires loom_rope_dim <= head_dim")
     if not 0.0 < self.loom_static_read_gate_init < 1.1:
       raise ValueError(f"loom_static_read_gate_init must be in (0, 1.1), got {self.loom_static_read_gate_init}")
     if (self.loom_situ_beta1 != 0.0 or self.loom_situ_beta2 != 0.0) and not (
@@ -97,8 +105,9 @@ def extract_loom_and_maxtext_argv(argv: list[str]) -> tuple[LoomConfig, list[str
   loom_kwargs = {}
   mt_yml = {}
   for k, v in raw_yml.items():
-    if k in LOOM_FIELD_TYPES:
-      loom_kwargs[k] = v
+    canon = "rope_overwrite" if k == "loom_rope_overwrite" else k
+    if canon in LOOM_FIELD_TYPES:
+      loom_kwargs[canon] = v
     else:
       mt_yml[k] = v
 
@@ -108,8 +117,9 @@ def extract_loom_and_maxtext_argv(argv: list[str]) -> tuple[LoomConfig, list[str
   for arg in argv[2:]:
     if "=" in arg:
       k, v = arg.split("=", 1)
-      if k in LOOM_FIELD_TYPES:
-        loom_kwargs[k] = _parse_scalar(v)
+      canon = "rope_overwrite" if k == "loom_rope_overwrite" else k
+      if canon in LOOM_FIELD_TYPES:
+        loom_kwargs[canon] = _parse_scalar(v)
         continue
     clean_cli.append(arg)
 

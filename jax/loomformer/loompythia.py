@@ -104,13 +104,14 @@ class LoomPythiaMHA(nn.Module):
 
     self.W_q = dense_proj((n, r_dim), base_init, ("embed", "q_heads", "kv"), cfg, use_bias=True, name="W_q")
     self.W_k = dense_proj((n, r_dim), base_init, ("embed", "kv_heads", "kv_head_dim"), cfg, use_bias=True, name="W_k")
+    qk_dim = lc.qk_nope_dim(d) + r_dim
     self.q_norm_scale = self.param(
         "q_norm_scale", nn.with_logical_partitioning(nn.initializers.ones, ("embed",)),
-        (d + r_dim,), cfg.weight_dtype,
+        (qk_dim,), cfg.weight_dtype,
     )
     self.k_norm_scale = self.param(
         "k_norm_scale", nn.with_logical_partitioning(nn.initializers.ones, ("embed",)),
-        (d + r_dim,), cfg.weight_dtype,
+        (qk_dim,), cfg.weight_dtype,
     )
     self.rotary_q = nnx_wrappers.to_linen(
         embeddings.RotaryEmbedding, min_timescale=cfg.rope_min_timescale, max_timescale=cfg.rope_max_timescale,
@@ -130,7 +131,7 @@ class LoomPythiaMHA(nn.Module):
       self.m_write = MWrite(config=cfg, loom_cfg=lc, up_lead_axis=up_lead, name="m_write")
 
   def _logit_scale_dim(self) -> int:
-    full_qk = self.config.head_dim + self.loom_cfg.loom_rope_dim
+    full_qk = self.loom_cfg.qk_nope_dim(self.config.head_dim) + self.loom_cfg.loom_rope_dim
     return full_qk if self.loom_cfg.loom_qk_scale_dim == "qk_dim" else self.config.head_dim
 
   def attend(self, q: Array, k: Array, v: Array, segment_ids, window: int, seq_minor_default: bool) -> Array:
@@ -139,6 +140,7 @@ class LoomPythiaMHA(nn.Module):
   def __call__(self, x: Array, positions: Array, segment_ids, M_in: Array, window: int):
     cfg, lc = self.config, self.loom_cfg
     d = cfg.head_dim
+    nope_dim = lc.qk_nope_dim(d)
     use_qknorm = bool(getattr(cfg, "use_qk_norm", True))
     scale_dim = self._logit_scale_dim()
     x = nn.with_logical_constraint(x, ("activation_batch", "activation_length", "activation_embed"))
@@ -157,15 +159,16 @@ class LoomPythiaMHA(nn.Module):
     o_m = self.read_o(M_tilde, x, xr, self.c_vo[0])                           # btnk,btkd->btnd (run before read_v for vo_clone_init)
     v = self.read_v(M_tilde, x, xr, self.c_vo[0])                             # btnk,btkd->btnd
 
-    # 2. Concatenate RoPE tail projections, apply full-head QKNorm, then RoPE on tail [d : d+r]
+    # 2. Concatenate RoPE tail projections (onto [:nope_dim]), apply full-head QKNorm, then RoPE on tail [nope_dim:]
     qr, kr = self.W_q(x), self.W_k(x)                                         # btD,D(nr)->btnr
+    q_tilde, k_tilde = q_tilde[..., :nope_dim], k_tilde[..., :nope_dim]
     if use_qknorm:
-      q = jnp.concatenate((q_tilde, qr), axis=-1)                             # btnd,btnr->btnh (h = d + r)
-      k = jnp.concatenate((k_tilde, kr), axis=-1)                             # btnd,btnr->btnh
+      q = jnp.concatenate((q_tilde, qr), axis=-1)                             # btnh (h = nope_dim + r)
+      k = jnp.concatenate((k_tilde, kr), axis=-1)                             # btnh
       q = rms_norm_unit(q, float(cfg.normalization_layer_epsilon)) * jnp.asarray(self.q_norm_scale, cfg.dtype)
       k = rms_norm_unit(k, float(cfg.normalization_layer_epsilon)) * jnp.asarray(self.k_norm_scale, cfg.dtype)
-      q = jnp.concatenate((q[..., :d], self.rotary_q(q[..., d:], positions)), axis=-1)
-      k = jnp.concatenate((k[..., :d], self.rotary_k(k[..., d:], positions)), axis=-1)
+      q = jnp.concatenate((q[..., :nope_dim], self.rotary_q(q[..., nope_dim:], positions)), axis=-1)
+      k = jnp.concatenate((k[..., :nope_dim], self.rotary_k(k[..., nope_dim:], positions)), axis=-1)
     else:
       q = jnp.concatenate((q_tilde, self.rotary_q(qr, positions)), axis=-1)
       k = jnp.concatenate((k_tilde, self.rotary_k(kr, positions)), axis=-1)

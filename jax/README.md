@@ -56,7 +56,7 @@ python jax/train_loom.py jax/configs/loomformer_medium.yml \
   steps=10
 ```
 
-Set `loom_pallas=False` on the command line to switch from the fused TPU Pallas kernels (`loom_pallas.py`) to the pure-JAX `einsum` reference path (`loomformer.py` / `loompythia.py`) on the identical parameter tree.
+Set `loom_pallas=False` on the command line to switch from the fused TPU Pallas kernels (`loom_pallas.py`) to the pure-JAX `einsum` reference path (`loomformer.py` / `loompythia.py`) on the identical parameter tree. Pass `rope_overwrite=True` to overwrite the last $r$ matrix-read Q/K coordinates with RoPE (`qk_dim = d` instead of `d + r`, Section 5.4).
 
 ## Running Tests
 

@@ -399,11 +399,12 @@ class LoomMHA(nn.Module):
     o_m = self.read_o(M_tilde, x, xr, self.c_vo[0])                           # btnk,btkd->btnd (run before read_v for vo_clone_init)
     v = self.read_v(M_tilde, x, xr, self.c_vo[0])                             # btnk,btkd->btnd
 
-    # 2. Vector-stream RoPE coordinates concatenated onto M-read Q/K (Paper Eq. 7)
+    # 2. Vector-stream RoPE coordinates concatenated onto (or overwriting the last r cols of) M-read Q/K (Paper Eq. 7, Sec. 5.4)
+    nope_dim = lc.qk_nope_dim(cfg.head_dim)
     qr = self.rotary_q(self.W_q(x), positions)                                # btD,D(nr)->btnr
     kr = self.rotary_k(self.W_k(x), positions)                                # btD,D(nr)->btnr
-    q = jnp.concatenate((q_tilde, qr), axis=-1)                               # btnd,btnr->btnh (h = d + r)
-    k = jnp.concatenate((k_tilde, kr), axis=-1)                               # btnd,btnr->btnh
+    q = jnp.concatenate((q_tilde[..., :nope_dim], qr), axis=-1)               # btnh (h = d if rope_overwrite else d + r)
+    k = jnp.concatenate((k_tilde[..., :nope_dim], kr), axis=-1)               # btnh
 
     q = nn.with_logical_constraint(q, ("activation_kv_batch", "activation_length", "activation_kv_heads", "activation_kv_head_dim"))
     k = nn.with_logical_constraint(k, ("activation_kv_batch", "activation_length", "activation_kv_heads", "activation_kv_head_dim"))

@@ -147,6 +147,7 @@ class LoomFormerZeroPatchTest(unittest.TestCase):
     extra_med = ["base_num_decoder_layers=4", "vocab_size=1024"]
     self._check_pure_vs_pallas("loomformer_medium.yml", extra_med, "float32", 1e-3, 4.5e-2, 5e-3)
     self._check_pure_vs_pallas("loomformer_medium.yml", extra_med, "bfloat16", 2e-2, 8e-2, 3e-2)
+    self._check_pure_vs_pallas("loomformer_medium.yml", extra_med + ["rope_overwrite=True"], "bfloat16", 2e-2, 8e-2, 3e-2)
     # XL-SiTU style: `n=4` (`n % 8 != 0`, exercising `_whole_keys` HBM slab path) + SiTU-GLU
     extra_xl = [
         "base_emb_dim=384", "base_num_query_heads=4", "base_num_kv_heads=4", "head_dim=96",
@@ -165,6 +166,64 @@ class LoomFormerZeroPatchTest(unittest.TestCase):
     ]
     self._check_pure_vs_pallas("loompythia_2p8b.yml", extra, "float32", 1e-3, 4.5e-2, 5e-3)
     self._check_pure_vs_pallas("loompythia_2p8b.yml", extra, "bfloat16", 2e-2, 8e-2, 3e-2)
+    self._check_pure_vs_pallas("loompythia_2p8b.yml", extra + ["rope_overwrite=True"], "bfloat16", 2e-2, 8e-2, 3e-2)
+
+  def test_rope_overwrite_shapes_params_and_grads(self):
+    """Verify `rope_overwrite=True` preserves Llama param counts, trims Pythia QKNorm scales to `d`, and yields finite grads."""
+    x = jnp.ones((1, 64), dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(64, dtype=jnp.int32)[None, :], (1, 64))
+    seg = jnp.ones((1, 64), dtype=jnp.int32)
+    rng = jax.random.PRNGKey(11)
+
+    # 1. LoomFormer-Medium: exact same param count (432,112,228) under rope_overwrite=True
+    mt_m, lc_m, mesh_m = _init_configs(
+        "loomformer_medium.yml",
+        ["per_device_batch_size=1", "max_target_length=64", "num_vocab_tiling=1", "rope_overwrite=True"],
+    )
+    self.assertTrue(lc_m.rope_overwrite)
+    self.assertEqual(lc_m.qk_nope_dim(mt_m.head_dim), 75 - 18)
+    mdl_m = build_loom_model(config=mt_m, mesh=mesh_m, loom_cfg=lc_m)
+    av_m = jax.eval_shape(lambda k: mdl_m.init(k, x, pos, enable_dropout=False), rng)
+    cnt_m = sum(int(np.prod(v.shape)) for v in jax.tree_util.tree_leaves(av_m["params"]))
+    self.assertEqual(cnt_m, 432_112_228)
+
+    # 2. LoomPythia-2.8B: q_norm_scale / k_norm_scale shrink from (100,) -> (80,) per layer (-2 * 32 * 20 = -1,280 params)
+    mt_p, lc_p, mesh_p = _init_configs(
+        "loompythia_2p8b.yml",
+        ["per_device_batch_size=1", "max_target_length=64", "num_vocab_tiling=1", "loom_rope_overwrite=True"],
+    )
+    self.assertTrue(lc_p.rope_overwrite)
+    mdl_p = build_loom_model(config=mt_p, mesh=mesh_p, loom_cfg=lc_p)
+    av_p = jax.eval_shape(lambda k: mdl_p.init(k, x, pos, enable_dropout=False), rng)
+    cnt_p = sum(int(np.prod(v.shape)) for v in jax.tree_util.tree_leaves(av_p["params"]))
+    self.assertEqual(cnt_p, 2_775_190_944 - 2 * 32 * 20)
+
+    # 3. Small forward + backward execution check for both backbones with rope_overwrite=True
+    for yml_name, extra in (
+        ("loomformer_medium.yml", [
+            "base_emb_dim=300", "base_num_query_heads=4", "base_num_kv_heads=4", "head_dim=75",
+            "base_mlp_dim=640", "base_num_decoder_layers=2", "loom_d_k=8", "loom_d_r=32", "loom_rope_dim=18",
+            "loom_ffn_m_dim=300", "loom_last_ffn_x_dim=960", "vocab_size=256",
+        ]),
+        ("loompythia_2p8b.yml", [
+            "base_emb_dim=320", "base_num_query_heads=4", "base_num_kv_heads=4", "head_dim=80",
+            "base_mlp_dim=640", "base_num_decoder_layers=2", "loom_d_k=8", "loom_d_r=32", "loom_rope_dim=20",
+            "loom_ffn_m_dim=320", "loom_last_ffn_x_dim=960", "vocab_size=256",
+        ]),
+    ):
+      mt_s, lc_s, mesh_s = _init_configs(
+          yml_name,
+          extra + ["per_device_batch_size=1", "max_target_length=64", "num_vocab_tiling=1",
+                   "loom_pallas=False", "loom_splash=False", "rope_overwrite=True"],
+      )
+      mdl_s = build_loom_model(config=mt_s, mesh=mesh_s, loom_cfg=lc_s)
+      vars_s = mdl_s.init(rng, x, pos, decoder_segment_ids=seg, enable_dropout=False)
+      loss_s, grads_s = jax.jit(jax.value_and_grad(
+          lambda p: jnp.mean(mdl_s.apply({"params": p}, x, pos, decoder_segment_ids=seg, enable_dropout=False).astype(jnp.float32) ** 2)
+      ))(vars_s["params"])
+      self.assertTrue(np.isfinite(float(loss_s)))
+      for leaf in jax.tree_util.tree_leaves(grads_s):
+        self.assertTrue(np.all(np.isfinite(np.asarray(leaf, dtype=np.float32))))
 
   def test_official_maxtext_train_step_with_vocab_tiling(self):
     """Run 5 compiled official `maxtext-v0.2.0` `train_step` iterations (`num_vocab_tiling=2` + `adam_pax` + `adamw_mask`)."""
