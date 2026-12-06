@@ -628,6 +628,8 @@ class FastLoomFormer(_LlamaBase):
     m = hf.model
     self.kd, self.vd, self.s = c.head_dim, c.d_k, c.rope_dim
     self.rope_overwrite = bool(getattr(c, "rope_overwrite", False))
+    self.qk_cols = (self.kd - self.s) if self.rope_overwrite else self.kd
+    self.dqk = self.qk_cols + self.s
     self.key_eps, self.write_eps, self.key_scale = c.read_key_eps, c.write_eps, c.read_key_scale
     self.static_scale = 1.1 / c.static_read_gate_init
 
@@ -641,8 +643,8 @@ class FastLoomFormer(_LlamaBase):
     self.register_buffer("rope_cos", cos, persistent=False)
     self.register_buffer("rope_sin", sin, persistent=False)
 
-    # Generic Triton kernel requires head_dim >= 16, BF16, and standard concatenated RoPE
-    self.kernels = USE_KERNELS and self.embed.dtype == torch.bfloat16 and self.kd >= 16 and not self.rope_overwrite
+    # Generic Triton kernel requires head_dim >= 16 and BF16 (supports both concat and rope_overwrite)
+    self.kernels = USE_KERNELS and self.embed.dtype == torch.bfloat16 and self.kd >= 16
 
     self.layers = nn.ModuleList()
     for layer in m.layers:
@@ -692,9 +694,8 @@ class FastLoomFormer(_LlamaBase):
       self.layers.append(p)
 
   def new_state(self, batch: int, max_len: int, layout: str = "rows") -> PaddedState:
-    qk_dim = self.kd if self.rope_overwrite else self.kd + self.s
     return PaddedState(
-        len(self.layers), batch, self.n, max_len, qk_dim, self.kd, (self.kd, self.vd),
+        len(self.layers), batch, self.n, max_len, self.dqk, self.kd, (self.kd, self.vd),
         dtype=self.embed.dtype, device=self.embed.device, layout=layout,
     )
 
@@ -829,7 +830,7 @@ class FastLoomFormer(_LlamaBase):
           self.rope_sin, p.xb, wb, b, n, kd, vd, s, pending is not None, decode, self.write_eps, self.eps, self.key_eps,
           self.key_scale, self.static_scale, p.qk_scale, p.vo_scale, q_mult, sub, groups, warps,
           state.k(i) if decode else None, state.v(i) if decode else None, g1_off, g2_off, o["shift"][0],
-          o["std"][0], o["gates"][0], c1_vo,
+          o["std"][0], o["gates"][0], c1_vo, self.qk_cols,
       )
       if pending is not None:
         M = m_new
@@ -839,11 +840,16 @@ class FastLoomFormer(_LlamaBase):
       q, k = (qk[:, j].view(b, t, n, qw) for j in (0, 1))
       value, local_o = (vo[:, j].view(b, t, n, vw)[..., :kd] for j in (0, 1))
       if decode:
-        y = decode_attention(q[:, 0, :, None, : kd + s], state.k(i), state.v(i), lengths, state.layout)[:, None, :, 0]
+        y = decode_attention(q[:, 0, :, None, :self.dqk], state.k(i), state.v(i), lengths, state.layout)[:, None, :, 0]
       else:
         if state is not None:
-          state.store_prefill(i, k[..., : kd + s].transpose(1, 2), value.transpose(1, 2))
-        y = strict_attention_cudnn(q, k, vo[:, 0].view(b, t, n, vw))[..., :kd]
+          state.store_prefill(i, k[..., :self.dqk].transpose(1, 2), value.transpose(1, 2))
+        if os.environ.get("LOOM_PREFILL_BACKEND", "auto") == "flash" or (
+            os.environ.get("LOOM_PREFILL_BACKEND", "auto") == "auto" and self.rope_overwrite and qw == vw
+        ):
+          y = prefill_sdpa(q, k, vo[:, 0].view(b, t, n, vw), strict=True)[..., :kd]
+        else:
+          y = strict_attention_cudnn(q, k, vo[:, 0].view(b, t, n, vw))[..., :kd]
       o_head = (y + local_o).reshape(rows, n * kd)
       x = x + F.linear(o_head, p.out_w)
       c1, c1_vo = (y.reshape(rows, n * kd), vo) if decode else (o_head, None)

@@ -160,27 +160,28 @@ class LoomPyTorchTest(unittest.TestCase):
     if not torch.cuda.is_available():
       self.skipTest("CUDA required for Triton fast_inference test.")
     for hd, dk, rdim in [(75, 32, 18), (96, 40, 24)]:
-      n = 8
-      cfg = LoomFormerConfig(
-          vocab_size=512, hidden_size=n * hd, num_hidden_layers=3, num_attention_heads=n,
-          head_dim=hd, d_k=dk, d_r=128, rope_dim=rdim, intermediate_size=512,
-          last_ffn_x_dim=768, ffn_m_dim=256, loom_enabled=True,
-      )
-      hf = LoomFormerForCausalLM(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
-      _perturb_nonzero(hf, seed=77 + hd)
-      fast = fast_inference.build(hf)
-      self.assertTrue(fast.kernels, f"Expected generic Triton kernels active for head_dim={hd}")
+      for rope_overwrite in (False, True):
+        n = 8
+        cfg = LoomFormerConfig(
+            vocab_size=512, hidden_size=n * hd, num_hidden_layers=3, num_attention_heads=n,
+            head_dim=hd, d_k=dk, d_r=128, rope_dim=rdim, intermediate_size=512,
+            last_ffn_x_dim=768, ffn_m_dim=256, loom_enabled=True, rope_overwrite=rope_overwrite,
+        )
+        hf = LoomFormerForCausalLM(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+        _perturb_nonzero(hf, seed=77 + hd + int(rope_overwrite))
+        fast = fast_inference.build(hf)
+        self.assertTrue(fast.kernels, f"Expected generic Triton kernels active for head_dim={hd}, rope_overwrite={rope_overwrite}")
 
-      for bs in (1, 4):
-        ids = torch.randint(1, cfg.vocab_size, (bs, 160), device="cuda")
-        with torch.no_grad():
-          ref_full = hf(ids, use_cache=False).logits
-          state = fast.new_state(bs, 256)
-          fast_pre = fast.prefill(ids[:, :128], state, last_only=False)
-          self.assertLess(_mean_kl(ref_full[:, :128], fast_pre), 5e-4, f"LoomFormer hd={hd} prefill KL")
-          dec_logits = [fast.decode(ids[:, t : t + 1], state) for t in range(128, 160)]
-          fast_dec = torch.cat(dec_logits, dim=1)
-          self.assertLess(_mean_kl(ref_full[:, 128:], fast_dec), 5e-4, f"LoomFormer hd={hd} decode KL")
+        for bs in (1, 4):
+          ids = torch.randint(1, cfg.vocab_size, (bs, 160), device="cuda")
+          with torch.no_grad():
+            ref_full = hf(ids, use_cache=False).logits
+            state = fast.new_state(bs, 256)
+            fast_pre = fast.prefill(ids[:, :128], state, last_only=False)
+            self.assertLess(_mean_kl(ref_full[:, :128], fast_pre), 5e-4, f"LoomFormer hd={hd} ro={rope_overwrite} prefill KL")
+            dec_logits = [fast.decode(ids[:, t : t + 1], state) for t in range(128, 160)]
+            fast_dec = torch.cat(dec_logits, dim=1)
+            self.assertLess(_mean_kl(ref_full[:, 128:], fast_dec), 5e-4, f"LoomFormer hd={hd} ro={rope_overwrite} decode KL")
 
 
 if __name__ == "__main__":

@@ -582,7 +582,7 @@ class LoomTrainingTest(unittest.TestCase):
     from training.configs import build_preset_config
     from training.triton_ops import _fa_head_dim
 
-    for preset, expected_qw in (("160m", 64), ("large", 96), ("xl", 96), ("2.8b", 96)):
+    for preset, expected_qw in (("160m", 64), ("medium", 96), ("large", 96), ("xl", 96), ("2.8b", 96)):
       torch._dynamo.reset()
       cfg = build_preset_config(
           preset, loom_enabled=True, vocab_size=512, num_hidden_layers=2,
@@ -630,6 +630,7 @@ class LoomTrainingTest(unittest.TestCase):
           self.assertGreater(cos, 0.99, f"Low rope_overwrite grad cosine {cos:.5f} in {preset}/{k}")
 
       align = verify_inference_alignment(model, seq_len=128, prefill_len=96, batch_size=2)
+      self.assertEqual(align["fast_kernels_active"], 1.0, f"Expected fast_inference Triton kernels active in {preset}")
       self.assertLess(align["kl_train_vs_fast_full"], 5e-4, f"{preset} rope_overwrite alignment KL too high: {align}")
 
 

@@ -116,6 +116,7 @@ class LoomEmbedWrite(nn.Module):
     self.W_w1 = nn.Linear(hidden_size, d_r, bias=False)
     self.W_w2 = nn.Linear(d_r, num_heads * d_k, bias=True)
     self.W_wg = nn.Linear(hidden_size, num_heads, bias=True)
+    self.W_wg._is_write_gate = True
 
   def forward(self, x_0: torch.Tensor) -> torch.Tensor:
     content_raw = split_heads(self.W_e(x_0), self.num_heads)
@@ -277,6 +278,7 @@ class LoomFormerDecoderLayer(nn.Module):
       self.ffn_W_w1 = nn.Linear(hidden_size, config.d_r, bias=False)
       self.ffn_W_w2 = nn.Linear(config.d_r, num_heads * config.d_k, bias=True)
       self.ffn_W_wg = nn.Linear(hidden_size, num_heads, bias=True)
+      self.ffn_W_wg._is_write_gate = True
       self.ffn_divisor = config.ffn_write_divisor
 
   def _ffn_m(self, hidden: torch.Tensor, M: torch.Tensor, attn_write) -> torch.Tensor:
@@ -346,7 +348,10 @@ class LoomFormerPreTrainedModel(PreTrainedModel):
       if not _skip(module.weight):
         module.weight.data.normal_(0.0, cfg.initializer_range)
       if getattr(module, "bias", None) is not None and not _skip(module.bias):
-        module.bias.data.zero_()
+        if getattr(module, "_is_write_gate", False):
+          module.bias.data.fill_(_logit(cfg.write_gate_init))
+        else:
+          module.bias.data.zero_()
     elif isinstance(module, RMSNorm):
       if not _skip(module.weight):
         module.weight.data.fill_(1.0)
