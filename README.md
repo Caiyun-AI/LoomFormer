@@ -13,6 +13,12 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
   🤗 <a href="https://huggingface.co/Caiyun-AI/mHC-Pythia-2.8B"><b>mHC-Pythia-2.8B</b></a>
 </p>
 
+<div align="center">
+
+[![Papers with Code: #2 on The Pile](https://paperswithcode.co/api/v1/papers/2611.30634/leaderboard-badge.svg?eval=53600&live=1)](https://paperswithcode.co/api/v1/papers/2611.30634/leaderboard-badge-link?eval=53600)
+
+</div>
+
 <p align="center">
   <img src="assets/loomformer_weave.gif" width="82%" alt="Loom Attention: Per-Token Circuit Rewiring"/>
 </p>
