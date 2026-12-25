@@ -25,11 +25,7 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
 
 ## Updates
 
-**WriteVNorm for PyTorch and JAX training.** We recommend enabling both `m_emb_norm` and `m_ffn_norm` by default for new large-scale runs. They apply parameter-free, per-head RMS normalization to the embedding and FFN values written to matrix memory. For LoomFormer, use WriteVNorm with the standard SwiGLU recipe as an alternative to bounded SiTU-GLU for improving training stability. Use the regular XL config or set both SiTU beta values to zero in a SiTU-based recipe.
-
-Set both options to `true` in either training YAML. For command-line overrides, use `--m-emb-norm --m-ffn-norm` with [PyTorch training](pytorch/README.md) and `m_emb_norm=True m_ffn_norm=True` with [JAX training](jax/README.md). Both options default to `false` in the code so the published recipes and existing checkpoints retain their original behavior. Keep these settings consistent when resuming training or exporting a checkpoint.
-
-**TODO:** Fuse FFN value normalization into the PyTorch Triton training write kernel and add WriteVNorm to the Triton fast-inference path. For now, PyTorch training normalizes the values before the existing write kernel. Use the HuggingFace model directly for inference with WriteVNorm.
+- **2026-12-25 · Training stability.** For new large-scale runs in PyTorch or JAX, enable `m_emb_norm` and `m_ffn_norm`. These settings let you use standard SwiGLU in place of SiTU-GLU to improve training stability.
 
 ## About
 
