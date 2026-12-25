@@ -23,6 +23,10 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
   <img src="assets/loomformer_weave.gif" width="82%" alt="Loom Attention: Per-Token Circuit Rewiring"/>
 </p>
 
+## Updates
+
+- **2026-12-25 · Training stability.** For new large-scale runs in PyTorch or JAX, enable `m_emb_norm` and `m_ffn_norm`. These settings let you use standard SwiGLU in place of SiTU-GLU to improve training stability.
+
 ## About
 
 Transformers solve tasks by composing attention heads across layers into circuits, yet the vertical composition between heads is fixed after training by static projection products (*virtual weights*). While attention makes the **horizontal** flow across tokens input-dependent, the **vertical** flow across heads remains static—and recent multi-stream or depth-attention architectures (DenseFormer, HC/mHC, MUDDFormer, AttnRes) only aggregate already-summed layer hidden states rather than individual heads.

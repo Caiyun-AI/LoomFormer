@@ -217,7 +217,11 @@ class FastLoomLayer(_FastDecoderLayerBase):
         mem_gate, mem_up = F.linear(hidden, torch.cat((ffn_m.gate.weight, ffn_m.up.weight), dim=0)).chunk(2, dim=-1)
         mem_content = ffn_m.down(F.silu(mem_gate) * mem_up)
 
-    if self.layer.ffn_divisor != 1.0:
+    if self.layer.m_ffn_norm:
+      # TODO: Fuse FFN value RMSNorm into the Triton MWrite forward and backward.
+      mem_content = rms_norm_unit(mem_content.unflatten(-1, (self.num_heads, self.head_dim)),
+                                  self.layer.write_eps).flatten(-2)
+    elif self.layer.ffn_divisor != 1.0:
       mem_content = (mem_content.float() / self.layer.ffn_divisor).to(mem_content.dtype)
 
     aux_weights = [self.layer.ffn_W_wg.weight, self.layer.ffn_W_w1.weight]

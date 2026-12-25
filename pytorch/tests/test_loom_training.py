@@ -40,6 +40,45 @@ def _mean_kl(p: torch.Tensor, q: torch.Tensor) -> float:
 
 class LoomTrainingTest(unittest.TestCase):
 
+  def test_write_v_norm_config(self):
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml") as config_file:
+      config_file.write("m_emb_norm: true\nm_ffn_norm: false\n")
+      config_file.flush()
+      cfg = build_model_config_from_args(parse_args(["--config", config_file.name, "--m-ffn-norm"]))
+      self.assertTrue(cfg.m_emb_norm)
+      self.assertTrue(cfg.m_ffn_norm)
+      cfg = build_model_config_from_args(parse_args(["--config", config_file.name, "--no-m-emb-norm"]))
+      self.assertFalse(cfg.m_emb_norm)
+      self.assertFalse(cfg.m_ffn_norm)
+
+  @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton training test.")
+  def test_write_v_norm_triton_train_parity(self):
+    torch.manual_seed(123)
+    cfg = build_loomllama_160m_config(
+        vocab_size=512, num_hidden_layers=2, hidden_size=256, num_attention_heads=4,
+        intermediate_size=256, ffn_m_dim=128, last_ffn_x_dim=320,
+        m_emb_norm=True, m_ffn_norm=True,
+    )
+    model = LoomFormerForCausalLM(cfg).cuda().train()
+    train_model = build_train_model(model)
+    ids = torch.randint(1, cfg.vocab_size, (2, 64), device="cuda")
+    targets = torch.randint(1, cfg.vocab_size, ids.shape, device="cuda")
+    parameters = (model.model.embed_write.W_e.weight, model.model.layers[0].ffn_m.down.weight)
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+      logits_ref = model(ids, use_cache=False).logits
+      logits_tri = train_model(ids)
+      loss_ref = F.cross_entropy(logits_ref.flatten(0, 1), targets.flatten())
+      loss_tri = F.cross_entropy(logits_tri.flatten(0, 1), targets.flatten())
+    self.assertLess(abs(loss_ref.item() - loss_tri.item()), 2.5e-3)
+    self.assertLess(_mean_kl(logits_ref, logits_tri), 1e-4)
+    for ref, tri in zip(torch.autograd.grad(loss_ref, parameters), torch.autograd.grad(loss_tri, parameters)):
+      self.assertGreater(ref.norm().item(), 0.0)
+      self.assertTrue(torch.isfinite(tri).all())
+      self.assertGreater(F.cosine_similarity(ref.flatten(), tri.flatten(), dim=0).item(), 0.99)
+    with self.assertRaisesRegex(NotImplementedError, "WriteVNorm"):
+      fast_inference.build(model)
+
   def test_jax_aligned_initialization_and_wd_mask(self):
     """Verify JAX-aligned gate/q_bar/clone_vo initialization and AdamW weight-decay grouping."""
     cfg = build_loomllama_160m_config(loom_enabled=True, vocab_size=512, num_hidden_layers=3)

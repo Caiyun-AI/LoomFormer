@@ -247,6 +247,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
   )
   p.add_argument("--situ-beta1", type=float, default=0.0)
   p.add_argument("--situ-beta2", type=float, default=0.0)
+  p.add_argument("--m-emb-norm", action=argparse.BooleanOptionalAction, default=False,
+                 help="Apply per-head RMSNorm to embedding values written to M")
+  p.add_argument("--m-ffn-norm", action=argparse.BooleanOptionalAction, default=False,
+                 help="Apply per-head RMSNorm to FFN values written to M")
   p.add_argument("--init-std", type=float, default=0.0, help="Override initializer_range (0 = use preset)")
 
   # Data (FineWeb10B from modded-nanogpt)
@@ -345,6 +349,7 @@ def build_model_config_from_args(args: argparse.Namespace):
     if not args.loom_enabled:
       extra_cfg["last_ffn_x_dim"] = args.intermediate_size
   if args.loom_enabled:
+    extra_cfg.update(m_emb_norm=args.m_emb_norm, m_ffn_norm=args.m_ffn_norm)
     if args.d_k > 0:
       extra_cfg["d_k"] = args.d_k
     if args.d_r > 0:
@@ -624,14 +629,17 @@ def main(argv: Optional[List[str]] = None) -> Dict:
     )
 
     if args.verify_inference and device.startswith("cuda"):
-      align = verify_inference_alignment(raw_model)
-      summary["inference_alignment"] = align
-      log_print(
-          f"INFERENCE ALIGNMENT: fast_kernels={bool(align['fast_kernels_active'])} "
-          f"| KL(train, hf_ref)={align['kl_train_vs_hf_ref']:.2e} "
-          f"| KL(train, fast_full)={align['kl_train_vs_fast_full']:.2e} "
-          f"| max_abs_diff_prefill={align['max_abs_diff_prefill']:.2e}"
-      )
+      if config.m_emb_norm or config.m_ffn_norm:
+        log_print("Skipping fast_inference alignment. WriteVNorm uses the HuggingFace inference path.")
+      else:
+        align = verify_inference_alignment(raw_model)
+        summary["inference_alignment"] = align
+        log_print(
+            f"INFERENCE ALIGNMENT: fast_kernels={bool(align['fast_kernels_active'])} "
+            f"| KL(train, hf_ref)={align['kl_train_vs_hf_ref']:.2e} "
+            f"| KL(train, fast_full)={align['kl_train_vs_fast_full']:.2e} "
+            f"| max_abs_diff_prefill={align['max_abs_diff_prefill']:.2e}"
+        )
 
     if args.out_dir:
       os.makedirs(args.out_dir, exist_ok=True)

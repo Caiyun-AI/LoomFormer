@@ -168,6 +168,17 @@ class LoomFormerZeroPatchTest(unittest.TestCase):
     self._check_pure_vs_pallas("loompythia_2p8b.yml", extra, "bfloat16", 2e-2, 8e-2, 3e-2)
     self._check_pure_vs_pallas("loompythia_2p8b.yml", extra + ["rope_overwrite=True"], "bfloat16", 2e-2, 8e-2, 3e-2)
 
+  def test_pure_vs_pallas_write_v_norm(self):
+    extra = [
+        "base_emb_dim=384", "base_num_query_heads=4", "base_num_kv_heads=4", "head_dim=96",
+        "base_mlp_dim=768", "base_num_decoder_layers=3",
+        "loom_d_k=8", "loom_d_r=32", "loom_rope_dim=24",
+        "loom_ffn_m_dim=384", "loom_last_ffn_x_dim=1152", "vocab_size=1024",
+        "m_emb_norm=True", "m_ffn_norm=True",
+    ]
+    for config in ("loomformer_xl.yml", "loompythia_2p8b.yml"):
+      self._check_pure_vs_pallas(config, extra, "bfloat16", 2e-2, 8e-2, 3e-2)
+
   def test_rope_overwrite_shapes_params_and_grads(self):
     """Verify `rope_overwrite=True` preserves Llama param counts, trims Pythia QKNorm scales to `d`, and yields finite grads."""
     x = jnp.ones((1, 64), dtype=jnp.int32)

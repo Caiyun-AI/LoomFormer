@@ -40,6 +40,8 @@ class LoomConfig:
   loom_situ_beta1: float = 0.0
   loom_situ_beta2: float = 0.0
   loom_logits_bf16_dot_fp32_out: bool = False
+  m_emb_norm: bool = False
+  m_ffn_norm: bool = False
 
   def qk_nope_dim(self, head_dim: int) -> int:
     return head_dim - self.loom_rope_dim if self.rope_overwrite else head_dim
@@ -92,7 +94,7 @@ def _parse_scalar(raw: str):
 def extract_loom_and_maxtext_argv(argv: list[str]) -> tuple[LoomConfig, list[str], str]:
   """Split a LoomFormer YAML + CLI `argv` into `(LoomConfig, clean_maxtext_argv, tmp_yaml_path)`.
 
-  Official `maxtext-v0.2.0` uses Pydantic `ConfigDict(extra='forbid')`. Separating `loom_*` keys here
+  Official `maxtext-v0.2.0` uses Pydantic `ConfigDict(extra='forbid')`. Separating LoomConfig keys here
   lets us pass a 100% standard `MaxText` config without patching `maxtext.configs` at all.
   """
   if len(argv) < 2:

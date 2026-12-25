@@ -23,6 +23,11 @@ SHARED_GEMV = os.environ.get("LOOM_SHARED_GEMV", "0") == "1"
 USE_KERNELS = os.environ.get("LOOM_KERNELS", "1") == "1"
 
 
+def _check_write_v_norm(config):
+  if getattr(config, "m_emb_norm", False) or getattr(config, "m_ffn_norm", False):
+    raise NotImplementedError("fast_inference does not support WriteVNorm yet. Use the HuggingFace model directly.")
+
+
 def _pad_rows(w: torch.Tensor, multiple: int = 64) -> torch.Tensor:
   pad = -w.shape[0] % multiple
   if not pad:
@@ -205,6 +210,7 @@ class FastLoomPythia(nn.Module):
   def __init__(self, hf):
     super().__init__()
     c = hf.config
+    _check_write_v_norm(c)
     self.config = c
     m = hf.model
     self.d, self.n = c.hidden_size, c.num_attention_heads
@@ -623,6 +629,7 @@ class FastLoomFormer(_LlamaBase):
   """Fused Triton inference wrapper for `LoomFormerForCausalLM` (Medium / Large / XL / XL-SiTU)."""
 
   def __init__(self, hf):
+    _check_write_v_norm(hf.config)
     super().__init__(hf)
     c = hf.config
     m = hf.model
