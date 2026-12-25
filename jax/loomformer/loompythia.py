@@ -263,13 +263,15 @@ class LoomPythiaDecoderLayer(nn.Module):
       if lc.loom_pallas and jax.default_backend() == "tpu":
         M = loom_pallas.write(
             M, [attn_write, self.ffn_m_write.factors(o_ffn, h2, xw_f)],
-            epsilon=write_eps, content_divisors=(None, 1.0),
+            epsilon=write_eps, content_divisors=(None, None if lc.m_ffn_norm else 1.0),
             forward_tile=128, reverse_tile=128, vmem_mib=lc.loom_pallas_vmem_mib,
         )
       else:
         o_attn, wg_a_logits, km_a_raw = attn_write
         km_a = rms_norm_unit(km_a_raw, write_eps) * jax.nn.sigmoid(wg_a_logits)[..., None]  # btnk,btn1->btnk
         dM_attn = jnp.einsum("btnk,btnd->btkd", km_a, rms_norm_unit(o_attn, write_eps))     # btnk,btnd->btkd
+        if lc.m_ffn_norm:
+          o_ffn = rms_norm_unit(o_ffn, write_eps)
         dM_ffn = self.ffn_m_write(o_ffn, h2, xw_f)                                          # btnk,btnd->btkd
         M = (M + dM_attn + dM_ffn).astype(cfg.dtype)
 

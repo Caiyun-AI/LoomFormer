@@ -23,6 +23,14 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
   <img src="assets/loomformer_weave.gif" width="82%" alt="Loom Attention: Per-Token Circuit Rewiring"/>
 </p>
 
+## Updates
+
+**WriteVNorm for PyTorch and JAX training.** We recommend enabling both `m_emb_norm` and `m_ffn_norm` by default for new large-scale runs. They apply parameter-free, per-head RMS normalization to the embedding and FFN values written to matrix memory. For LoomFormer, use WriteVNorm with the standard SwiGLU recipe as an alternative to bounded SiTU-GLU for improving training stability. Use the regular XL config or set both SiTU beta values to zero in a SiTU-based recipe.
+
+Set both options to `true` in either training YAML. For command-line overrides, use `--m-emb-norm --m-ffn-norm` with [PyTorch training](pytorch/README.md) and `m_emb_norm=True m_ffn_norm=True` with [JAX training](jax/README.md). Both options default to `false` in the code so the published recipes and existing checkpoints retain their original behavior. Keep these settings consistent when resuming training or exporting a checkpoint.
+
+**TODO:** Fuse FFN value normalization into the PyTorch Triton training write kernel and add WriteVNorm to the Triton fast-inference path. For now, PyTorch training normalizes the values before the existing write kernel. Use the HuggingFace model directly for inference with WriteVNorm.
+
 ## About
 
 Transformers solve tasks by composing attention heads across layers into circuits, yet the vertical composition between heads is fixed after training by static projection products (*virtual weights*). While attention makes the **horizontal** flow across tokens input-dependent, the **vertical** flow across heads remains static—and recent multi-stream or depth-attention architectures (DenseFormer, HC/mHC, MUDDFormer, AttnRes) only aggregate already-summed layer hidden states rather than individual heads.

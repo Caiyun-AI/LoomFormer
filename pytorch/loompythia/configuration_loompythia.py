@@ -46,6 +46,8 @@ class LoomPythiaConfig(PretrainedConfig):
       use_cache: bool = True,
       bos_token_id: int = 0,
       eos_token_id: int = 0,
+      m_emb_norm: bool = False,
+      m_ffn_norm: bool = False,
       **kwargs,
   ):
     self.vocab_size = vocab_size
@@ -66,6 +68,8 @@ class LoomPythiaConfig(PretrainedConfig):
     self.static_read_gate_init = static_read_gate_init
     self.embed_write_divisor = embed_write_divisor
     self.ffn_write_divisor = ffn_write_divisor
+    self.m_emb_norm = m_emb_norm
+    self.m_ffn_norm = m_ffn_norm
     self.rope_min_timescale = rope_min_timescale
     self.rope_max_timescale = rope_max_timescale
     self.max_position_embeddings = max_position_embeddings

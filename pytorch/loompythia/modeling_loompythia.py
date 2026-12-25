@@ -96,7 +96,7 @@ class LoomEmbedWrite(nn.Module):
     D, n, d, d_k, d_r = config.hidden_size, config.num_attention_heads, config.head_dim, config.d_k, config.d_r
     self.n = n
     self.eps = config.write_eps
-    self.divisor = config.embed_write_divisor
+    self.divisor = None if config.m_emb_norm else config.embed_write_divisor
     self.W_e = nn.Linear(D, n * d, bias=False)
     self.W_w1 = nn.Linear(D, d_r, bias=False)
     self.W_w2 = nn.Linear(d_r, n * d_k, bias=True)
@@ -238,6 +238,7 @@ class LoomPythiaDecoderLayer(nn.Module):
       self.ffn_W_w2 = nn.Linear(config.d_r, n * config.d_k, bias=True)
       self.ffn_W_wg = nn.Linear(D, n, bias=True)
       self.ffn_divisor = config.ffn_write_divisor
+      self.m_ffn_norm = config.m_ffn_norm
 
   def forward(self, x, M, M_prev, shift_valid, rope, allowed, past_key_value=None):
     dx, attn_write = self.loom_mha(self.ln_1(x), M, M_prev, shift_valid, rope, allowed, past_key_value)
@@ -246,7 +247,11 @@ class LoomPythiaDecoderLayer(nn.Module):
     if attn_write is not None:
       km_a, content_a = attn_write
       dM = torch.einsum("btnk,btnd->btkd", km_a, content_a)
-      mem = split_heads((self.ffn_m(h).float() / self.ffn_divisor).to(h.dtype), self.n)
+      mem = self.ffn_m(h)
+      if self.m_ffn_norm:
+        mem = rms_norm_unit(split_heads(mem, self.n), self.write_eps)
+      else:
+        mem = split_heads((mem.float() / self.ffn_divisor).to(h.dtype), self.n)
       content_f = torch.sigmoid(self.ffn_W_wg(h))[..., None] * mem
       km_f = rms_norm_unit(split_heads(self.ffn_W_w2(gelu_approx(self.ffn_W_w1(h))), self.n), self.write_eps)
       dM = dM + torch.einsum("btnk,btnd->btkd", km_f, content_f)

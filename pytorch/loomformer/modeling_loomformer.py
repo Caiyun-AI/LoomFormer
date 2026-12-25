@@ -111,7 +111,7 @@ class LoomEmbedWrite(nn.Module):
     d_k, d_r = config.d_k, config.d_r
     self.num_heads = num_heads
     self.eps = config.write_eps
-    self.divisor = config.embed_write_divisor
+    self.divisor = None if config.m_emb_norm else config.embed_write_divisor
     self.W_e = nn.Linear(hidden_size, num_heads * head_dim, bias=False)
     self.W_w1 = nn.Linear(hidden_size, d_r, bias=False)
     self.W_w2 = nn.Linear(d_r, num_heads * d_k, bias=True)
@@ -280,6 +280,7 @@ class LoomFormerDecoderLayer(nn.Module):
       self.ffn_W_wg = nn.Linear(hidden_size, num_heads, bias=True)
       self.ffn_W_wg._is_write_gate = True
       self.ffn_divisor = config.ffn_write_divisor
+      self.m_ffn_norm = config.m_ffn_norm
 
   def _ffn_m(self, hidden: torch.Tensor, M: torch.Tensor, attn_write) -> torch.Tensor:
     """Memory FFN + memory write (`M_{l+1} = M_l + dM_attn + dM_ffn`)."""
@@ -287,7 +288,11 @@ class LoomFormerDecoderLayer(nn.Module):
       return M
     write_key_attn, content_attn = attn_write
     dM = torch.einsum("btnk,btnd->btkd", write_key_attn, content_attn)
-    mem_content = split_heads((self.ffn_m(hidden).float() / self.ffn_divisor).to(hidden.dtype), self.num_heads)
+    mem_content = self.ffn_m(hidden)
+    if self.m_ffn_norm:
+      mem_content = rms_norm_unit(split_heads(mem_content, self.num_heads), self.write_eps)
+    else:
+      mem_content = split_heads((mem_content.float() / self.ffn_divisor).to(hidden.dtype), self.num_heads)
     content_ffn = torch.sigmoid(self.ffn_W_wg(hidden))[..., None] * mem_content
     write_key_ffn = rms_norm_unit(
         split_heads(self.ffn_W_w2(gelu_approx(self.ffn_W_w1(hidden))), self.num_heads), self.write_eps
