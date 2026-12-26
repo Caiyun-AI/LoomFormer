@@ -25,7 +25,7 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
 
 ## Updates
 
-- **2026-12-25 · Training stability.** For new large-scale runs in PyTorch or JAX, enable `m_emb_norm` and `m_ffn_norm` to RMS-normalize the values of embedding FFN MWrite (matching LoomMHA MWrite). These settings remove the scale-specific magic constants in `embed_write_divisor`, improve training stability and let you use standard SwiGLU in place of SiTU-GLU.
+- **2026-12-25 · Training stability.** For new large-scale runs in PyTorch or JAX, enable `m_emb_norm` and `m_ffn_norm` to RMS-normalize the values of embedding and FFN MWrite (matching LoomMHA MWrite). These settings remove the scale-specific magic constants in `embed_write_divisor`, improve training stability and let you use standard SwiGLU in place of SiTU-GLU.
 
 ## About
 
