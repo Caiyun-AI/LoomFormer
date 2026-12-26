@@ -29,7 +29,10 @@ This repository contains the official **JAX** (TPU Pallas) and **PyTorch** (Hugg
 
 ## About
 
-**Bare-bones tl;dr** (no loom metaphor or circuit jargon): dual streams (vector for control, matrix for head data) + dynamic per-head, per-Q/K/V/O matrix reads (replacing static $W^{Q,K,V}$) & per-head matrix writes + mutual dense projections between the two streams = 3.2x compute multiplier.
+**Bare-bones tl;dr** (no loom metaphor or circuit jargon): <br>
+dual streams (vector for control, matrix for head data) + <br>
+dynamic per-head matrix reads (also per-Q/K/V/O, replacing static $W^{Q,K,V}$) & writes + <br>
+mutual dense projections between the two streams = **3.2x** compute multiplier.
 
 Transformers solve tasks by composing attention heads across layers into circuits, yet the vertical composition between heads is fixed after training by static projection products (*virtual weights*). While attention makes the **horizontal** flow across tokens input-dependent, the **vertical** flow across heads remains static—and recent multi-stream or depth-attention architectures (DenseFormer, HC/mHC, MUDDFormer, AttnRes) only aggregate already-summed layer hidden states rather than individual heads.
 
